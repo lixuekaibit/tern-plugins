@@ -18,7 +18,14 @@
 - **停靠方式**：Tern 分屏停靠模式（`cx:new_block`），在当前标签页右侧打开独立分屏，不遮挡左侧终端文字，各标签页按需独立开关。
 - **默认宽度**：右侧 20%（`dir = "right", ratio = 0.2`），打开后支持拖拽调整宽度。
 - **触发方式**：快捷键 `Cmd+Shift+J` 及 Tern 命令面板命令（切换打开与关闭）。
-- **内部布局**：日历默认贴紧面板底部边栏（`flex: 0 0 auto`），上侧 Markdown 编辑区占满其余全部垂直空间；底部日历支持一键折叠收起与展开，Token 统计详情默认收起，点击日期时从日历上方以平滑上滑动效弹出。
+- **内部布局**：日历默认贴紧面板底部边栏（`flex: 0 0 auto`），日历正上方停靠一排水平叠压错落的全局纸质便签条（`flex: 0 0 auto`），上侧 Markdown 编辑区占满其余全部垂直空间；底部日历支持一键折叠收起与展开，Token 统计详情默认收起，点击日期时从日历上方以平滑上滑动效弹出。
+
+### 2.2.1 纸质便签条与悬浮手账纸编辑弹窗
+
+- **全局持久化**：便签不随日历日期切换消失，默认保存在 `<journal_dir>/_stickies.json`，可在 `~/.config/tern/notebook.toml` 通过 `stickies_file` 覆写；首次创建便签时才落盘。
+- **叠压错落视觉**：日历面板正上方水平叠放一排纸质索引便签（负横向间距叠压 + 不同探出高度 + 轻微自然倾角），每张便签创建时从 8 色文具调色板中随机分配并持久化颜色，右侧常驻 `+` 新建按钮。
+- **鼠标扫过动效与缩略图**：完全在客户端 `panel.luau` + CSS 驱动（零宿主 IPC、零轮询、固定外层命中槽防抖动）。鼠标扫过时目标便签抬起并置顶，两侧相邻便签向外轻倾避让形成拨动波浪动效，同时在上方通过 `tooltip` 顶层锚定弹出微型点阵手账纸缩略图（展示色条、标题与正文前 4 行摘要）。
+- **悬浮纸页编辑框**：点击便签或 `+` 在窗口顶层居中展开 `560×420` 点阵手账纸编辑弹窗（通过 `[ui.panel] images` 打包 `assets/paper_dot_grid.png` 并用原生 `ui.canvas` 绘制），带对应颜色顶部页签、标题与正文 500ms 防抖自动保存、随机换色、二次确认删除及点击遮罩 / `Escape` 关闭，且与 Token 统计抽屉保持互斥展开。
 
 ### 2.2 上侧 Markdown 编辑区
 
@@ -116,10 +123,13 @@
 │   ├── config.luau           # ~/.config/tern/notebook.toml 解析与默认值合并
 │   ├── date.luau             # 本地时区日期计算、月历网格生成、UTC ISO8601 转本地日期
 │   ├── note.luau             # Journal 目录管理、模板渲染、笔记存在性扫描
+│   ├── sticky.luau           # 全局便签 JSON 读写、随机文具色、错落参数与缩略图摘要提取
 │   └── providers/
 │       ├── init.luau         # Provider 注册表与多源聚合逻辑
 │       ├── agycli.luau       # agycli 适配器（调用扫描脚本或增量解析）
 │       └── external.luau     # 外部命令脚本 Provider 执行与 JSON 校验
+├── assets/
+│   └── paper_dot_grid.png    # 4 号点阵手账纸背景素材（<=256KB，供 ui.canvas 原生绘制）
 └── scripts/
     └── scan_agycli.py        # 轻量 Python3 增量扫描器（供 tern.process.run 异步调用，零阻塞）
 ```
@@ -276,6 +286,9 @@ ui = "panel"
 ```toml
 # 笔记目录（默认 ~/Documents/Obsidian Vault/Brain Evolution/Journal）
 journal_dir = "~/Documents/Obsidian Vault/Brain Evolution/Journal"
+
+# 可选：全局便签数据文件路径（默认 <journal_dir>/_stickies.json）
+# stickies_file = "~/Documents/Obsidian Vault/Brain Evolution/Journal/_stickies.json"
 
 # Token 统计起始日期（留空时首次启动自动写入当天并持久化到 plugin kv）
 # start_date = "2026-12-29"

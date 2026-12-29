@@ -10,6 +10,7 @@ export type ExternalProviderConfig = {
 
 export type NotebookConfig = {
 	journal_dir: string,
+	stickies_file: string,
 	start_date: string,
 	refresh_interval_sec: number,
 	thresholds: {
@@ -401,8 +402,10 @@ local function validate_thresholds(val: any, fallback: { number }): { number }
 end
 
 function M.load(today_ymd: string): NotebookConfig
+	local default_journal = M.expand_home(DEFAULT_JOURNAL_DIR)
 	local cfg: NotebookConfig = {
-		journal_dir = M.expand_home(DEFAULT_JOURNAL_DIR),
+		journal_dir = default_journal,
+		stickies_file = default_journal .. "/_stickies.json",
 		start_date = "",
 		refresh_interval_sec = DEFAULT_REFRESH_SEC,
 		thresholds = {
@@ -432,6 +435,17 @@ function M.load(today_ymd: string): NotebookConfig
 
 	if type(raw.journal_dir) == "string" and #trim(raw.journal_dir) > 0 then
 		cfg.journal_dir = M.expand_home(trim(raw.journal_dir))
+	end
+
+	if type(raw.stickies_file) == "string" and #trim(raw.stickies_file) > 0 then
+		cfg.stickies_file = M.expand_home(trim(raw.stickies_file))
+	else
+		local base_dir = strip_trailing_slash(cfg.journal_dir)
+		if base_dir == "/" then
+			cfg.stickies_file = "/_stickies.json"
+		else
+			cfg.stickies_file = base_dir .. "/_stickies.json"
+		end
 	end
 
 	if type(raw.refresh_interval_sec) == "number" then

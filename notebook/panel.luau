@@ -37,6 +37,27 @@ type NoteModel = {
 	statusText: string,
 }
 
+type StickyTabModel = {
+	id: string,
+	title: string,
+	label: string,
+	previewLines: { string },
+	color: number,
+	tilt: number,
+	lift: number,
+	updatedAt: string,
+}
+
+type ActiveStickyModel = {
+	id: string,
+	title: string,
+	content: string,
+	color: number,
+	revision: number,
+	status: "saved" | "dirty" | "error",
+	statusText: string,
+}
+
 type PanelModel = {
 	today: string,
 	selectedDate: string,
@@ -52,6 +73,8 @@ type PanelModel = {
 	lastRefreshedAt: string,
 	todaySummaryText: string,
 	note: NoteModel,
+	stickies: { StickyTabModel }?,
+	activeSticky: ActiveStickyModel?,
 	cells: { CellModel },
 	detail: SelectedDetailModel,
 	nativeLeaves: any?,
@@ -61,6 +84,12 @@ local WEEKDAYS = { "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN" }
 local MONTH_SHORT = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" }
 
 local CALENDAR_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="11" rx="2"/><line x1="2" y1="6.5" x2="14" y2="6.5"/><line x1="5.5" y1="1.5" x2="5.5" y2="4"/><line x1="10.5" y1="1.5" x2="10.5" y2="4"/></svg>'
+local TRASH_SVG = '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5h11"/><path d="M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5"/><path d="M4 4.5l.7 8.4a1.2 1.2 0 0 0 1.2 1.1h4.2a1.2 1.2 0 0 0 1.2-1.1l.7-8.4"/></svg>'
+
+local STICKY_PAPER_W = 560
+local STICKY_PAPER_H = 420
+local STICKY_THUMB_W = 176
+local STICKY_THUMB_H = 122
 
 local prevModel: PanelModel? = nil
 local calDockMode: ("expanded" | "collapsed")? = nil
@@ -80,6 +109,21 @@ local prevCellState: { [number]: { day: string, classes: string, level: string }
 local modelRowCount = 0
 local emptyRowMounted = false
 local prevModelRowState: { [number]: { name: string, total: string } } = {}
+
+local stickyIds: { [number]: string } = {}
+local stickyTabCount = 0
+local stickyEmptyMounted = false
+local stickyAddMounted = false
+local prevStickyTabState: { [number]: { label: string, classes: string, color: string, tilt: string, lift: string } } = {}
+local hoveredStickyIdx: number? = nil
+local thumbMounted = false
+local thumbAnchorIdx: number? = nil
+local thumbLineCount = 0
+local thumbEmptyMounted = false
+local stickyModalMounted = false
+local activeStickyId = ""
+local lastOpenedStickyId = ""
+local lastStickyRevision: number? = nil
 
 local prevTexts: { [string]: string } = {}
 local prevClasses: { [string]: string } = {}
@@ -116,6 +160,20 @@ local function resetAllCaches()
 	modelRowCount = 0
 	emptyRowMounted = false
 	prevModelRowState = {}
+	stickyIds = {}
+	stickyTabCount = 0
+	stickyEmptyMounted = false
+	stickyAddMounted = false
+	prevStickyTabState = {}
+	hoveredStickyIdx = nil
+	thumbMounted = false
+	thumbAnchorIdx = nil
+	thumbLineCount = 0
+	thumbEmptyMounted = false
+	stickyModalMounted = false
+	activeStickyId = ""
+	lastOpenedStickyId = ""
+	lastStickyRevision = nil
 	calDockMode = nil
 	drawerMounted = false
 	editorMounted = false
@@ -193,6 +251,53 @@ local function resetCollapsedBarCache()
 		"collapsed_summary",
 		"btn_expand",
 	})
+end
+
+local function resetThumbCache()
+	local keys = {
+		"sticky_preview",
+		"sticky_thumb_canvas",
+		"sticky_thumb_inner",
+		"sticky_thumb_bar",
+		"sticky_thumb_title",
+		"sticky_thumb_lines",
+		"sticky_thumb_empty",
+	}
+	for i = 1, thumbLineCount do
+		table.insert(keys, "sticky_thumb_line_" .. tostring(i))
+	end
+	clearKeysCache(keys)
+	thumbMounted = false
+	thumbAnchorIdx = nil
+	thumbLineCount = 0
+	thumbEmptyMounted = false
+end
+
+local function resetStickyModalCache()
+	clearKeysCache({
+		"sticky_modal",
+		"sticky_modal_shell",
+		"sticky_modal_cap",
+		"sticky_modal_cap_lbl",
+		"sticky_paper",
+		"sticky_paper_canvas",
+		"sticky_paper_inner",
+		"sticky_modal_head",
+		"sticky_title_input",
+		"sticky_modal_actions",
+		"sticky_modal_status",
+		"btn_sticky_reroll",
+		"sticky_reroll_dot",
+		"sticky_reroll_lbl",
+		"btn_sticky_delete",
+		"sticky_del_icon",
+		"btn_sticky_close",
+		"sticky_modal_body",
+		"sticky_body_input",
+	})
+	stickyModalMounted = false
+	activeStickyId = ""
+	lastStickyRevision = nil
 end
 
 local function setText(ui: PaneUI, key: string, value: string)
@@ -727,9 +832,401 @@ local function syncCalendarDock(ui: PaneUI, model: PanelModel)
 	cellCount = n
 end
 
+local function buildStickyDock(ui: PaneUI)
+	ui.el("sticky_dock", "root", "div")
+	setClasses(ui, "sticky_dock", "nb-sticky-dock")
+
+	ui.el("sticky_rail", "sticky_dock", "div")
+	setClasses(ui, "sticky_rail", "nb-sticky-rail")
+	ui.bind("sticky_rail", "pointerleave")
+
+	ui.el("btn_sticky_add", "sticky_dock", "button")
+	setClasses(ui, "btn_sticky_add", "nb-sticky-add")
+	setText(ui, "btn_sticky_add", "+")
+	ui.bind("btn_sticky_add", "click")
+	stickyAddMounted = true
+end
+
+local function buildStickyTabClasses(idx: number, isActive: boolean): string
+	local parts = { "nb-sticky-tab" }
+	if idx > 1 then
+		table.insert(parts, "is-overlapped")
+	end
+	if isActive then
+		table.insert(parts, "is-active")
+	end
+	if hoveredStickyIdx ~= nil then
+		local diff = idx - hoveredStickyIdx
+		if diff == 0 then
+			table.insert(parts, "is-hovered")
+		elseif diff == -1 then
+			table.insert(parts, "is-wave-left")
+		elseif diff == 1 then
+			table.insert(parts, "is-wave-right")
+		elseif diff == -2 then
+			table.insert(parts, "is-wave-far-left")
+		elseif diff == 2 then
+			table.insert(parts, "is-wave-far-right")
+		end
+	end
+	return table.concat(parts, " ")
+end
+
+local function refreshStickyWaveClasses(ui: PaneUI, model: PanelModel?)
+	if model == nil then
+		return
+	end
+	local items = model.stickies or {}
+	local activeId = if model.activeSticky ~= nil then model.activeSticky.id else ""
+	for i = 1, stickyTabCount do
+		local item = items[i]
+		if item ~= nil then
+			local key = "sticky_tab_" .. tostring(i)
+			local cls = buildStickyTabClasses(i, item.id == activeId)
+			local prev = prevStickyTabState[i]
+			if prev == nil then
+				ui.classes(key, cls)
+			elseif prev.classes ~= cls then
+				prev.classes = cls
+				ui.classes(key, cls)
+			end
+		end
+	end
+end
+
+local function hideStickyThumb(ui: PaneUI)
+	if thumbMounted then
+		ui.remove("sticky_preview")
+		resetThumbCache()
+	end
+end
+
+local function syncStickyThumb(ui: PaneUI, model: PanelModel?)
+	if model == nil or model.activeSticky ~= nil or hoveredStickyIdx == nil then
+		hideStickyThumb(ui)
+		return
+	end
+	local items = model.stickies or {}
+	local item = items[hoveredStickyIdx]
+	if item == nil then
+		hideStickyThumb(ui)
+		return
+	end
+
+	local targetKey = "sticky_tab_" .. tostring(hoveredStickyIdx)
+	if not thumbMounted then
+		ui.el("sticky_preview", "root", "div")
+		setClasses(ui, "sticky_preview", "nb-sticky-thumb")
+		ui.layer("sticky_preview", "tooltip", { trap = "none" })
+
+		ui.el("sticky_thumb_canvas", "sticky_preview", "div")
+		setClasses(ui, "sticky_thumb_canvas", "nb-sticky-thumb-canvas")
+		ui.canvas("sticky_thumb_canvas", {
+			{ "image", 0, 0, STICKY_THUMB_W, STICKY_THUMB_H, "paper_dot_grid", radius = 8 },
+		})
+
+		ui.el("sticky_thumb_inner", "sticky_preview", "div")
+		setClasses(ui, "sticky_thumb_inner", "nb-sticky-thumb-inner")
+
+		ui.el("sticky_thumb_bar", "sticky_thumb_inner", "div")
+		setClasses(ui, "sticky_thumb_bar", "nb-sticky-thumb-bar")
+
+		ui.el("sticky_thumb_title", "sticky_thumb_inner", "div")
+		setClasses(ui, "sticky_thumb_title", "nb-sticky-thumb-title")
+
+		ui.el("sticky_thumb_lines", "sticky_thumb_inner", "div")
+		setClasses(ui, "sticky_thumb_lines", "nb-sticky-thumb-lines")
+
+		thumbMounted = true
+		thumbAnchorIdx = nil
+	end
+
+	if thumbAnchorIdx ~= hoveredStickyIdx then
+		ui.anchor("sticky_preview", targetKey, {
+			side = "above",
+			gap = 10,
+			margin = 8,
+			sizing = "fit",
+			dismiss = false,
+		})
+		thumbAnchorIdx = hoveredStickyIdx
+	end
+
+	setAttr(ui, "sticky_thumb_bar", "data-color", tostring(item.color or 0))
+	setText(ui, "sticky_thumb_title", item.label or "便签")
+
+	local lines = item.previewLines or {}
+	local n = math.min(#lines, 4)
+	if n > 0 then
+		if thumbEmptyMounted then
+			ui.remove("sticky_thumb_empty")
+			clearKeyCache("sticky_thumb_empty")
+			thumbEmptyMounted = false
+		end
+		for i = 1, n do
+			local lk = "sticky_thumb_line_" .. tostring(i)
+			if i > thumbLineCount then
+				ui.el(lk, "sticky_thumb_lines", "div")
+				setClasses(ui, lk, "nb-sticky-thumb-line")
+			end
+			setText(ui, lk, lines[i])
+		end
+		if n < thumbLineCount then
+			for i = n + 1, thumbLineCount do
+				local lk = "sticky_thumb_line_" .. tostring(i)
+				ui.remove(lk)
+				clearKeyCache(lk)
+			end
+		end
+		thumbLineCount = n
+	else
+		for i = 1, thumbLineCount do
+			local lk = "sticky_thumb_line_" .. tostring(i)
+			ui.remove(lk)
+			clearKeyCache(lk)
+		end
+		thumbLineCount = 0
+		if not thumbEmptyMounted then
+			ui.el("sticky_thumb_empty", "sticky_thumb_lines", "div")
+			setClasses(ui, "sticky_thumb_empty", "nb-sticky-thumb-empty")
+			setText(ui, "sticky_thumb_empty", "点击打开纸页记录…")
+			thumbEmptyMounted = true
+		end
+	end
+end
+
+local function syncStickyDock(ui: PaneUI, model: PanelModel)
+	local items = model.stickies or {}
+	local n = #items
+	local activeId = if model.activeSticky ~= nil then model.activeSticky.id else ""
+
+	if hoveredStickyIdx ~= nil and (hoveredStickyIdx < 1 or hoveredStickyIdx > n) then
+		hoveredStickyIdx = nil
+	end
+
+	if n == 0 then
+		for i = 1, stickyTabCount do
+			ui.remove("sticky_tab_" .. tostring(i))
+			stickyIds[i] = nil
+			prevStickyTabState[i] = nil
+		end
+		stickyTabCount = 0
+
+		if not stickyEmptyMounted then
+			ui.el("sticky_empty_btn", "sticky_rail", "button")
+			setClasses(ui, "sticky_empty_btn", "nb-sticky-empty-btn")
+			setText(ui, "sticky_empty_btn", "贴一张便签…")
+			ui.bind("sticky_empty_btn", "click")
+			stickyEmptyMounted = true
+		end
+	else
+		if stickyEmptyMounted then
+			ui.remove("sticky_empty_btn")
+			clearKeyCache("sticky_empty_btn")
+			stickyEmptyMounted = false
+		end
+
+		for i = 1, n do
+			local item = items[i]
+			local key = "sticky_tab_" .. tostring(i)
+			local flagKey = "sticky_flag_" .. tostring(i)
+			local lblKey = "sticky_tab_lbl_" .. tostring(i)
+
+			if i > stickyTabCount then
+				ui.el(key, "sticky_rail", "button")
+				ui.motion(key, { flip = 210, bounce = 0.14, exit = 140 })
+				ui.bind(key, "click")
+				ui.bind(key, "pointerenter")
+				ui.bind(key, "pointerleave")
+
+				ui.el(flagKey, key, "span")
+				ui.classes(flagKey, "nb-sticky-flag")
+
+				ui.el(lblKey, flagKey, "span")
+				ui.classes(lblKey, "nb-sticky-tab-lbl")
+			end
+
+			stickyIds[i] = item.id
+
+			local cls = buildStickyTabClasses(i, item.id == activeId)
+			local colorStr = tostring(item.color or 0)
+			local tiltStr = tostring(item.tilt or 0)
+			local liftStr = tostring(item.lift or 0)
+			local labelStr = item.label or "便签"
+			local prev = prevStickyTabState[i]
+
+			if prev == nil then
+				ui.classes(key, cls)
+				ui.attr(flagKey, "data-color", colorStr)
+				ui.attr(flagKey, "data-tilt", tiltStr)
+				ui.attr(flagKey, "data-lift", liftStr)
+				ui.text(lblKey, labelStr)
+				prevStickyTabState[i] = {
+					label = labelStr,
+					classes = cls,
+					color = colorStr,
+					tilt = tiltStr,
+					lift = liftStr,
+				}
+			else
+				if prev.classes ~= cls then
+					prev.classes = cls
+					ui.classes(key, cls)
+				end
+				if prev.color ~= colorStr then
+					prev.color = colorStr
+					ui.attr(flagKey, "data-color", colorStr)
+				end
+				if prev.tilt ~= tiltStr then
+					prev.tilt = tiltStr
+					ui.attr(flagKey, "data-tilt", tiltStr)
+				end
+				if prev.lift ~= liftStr then
+					prev.lift = liftStr
+					ui.attr(flagKey, "data-lift", liftStr)
+				end
+				if prev.label ~= labelStr then
+					prev.label = labelStr
+					ui.text(lblKey, labelStr)
+				end
+			end
+		end
+
+		if n < stickyTabCount then
+			for i = n + 1, stickyTabCount do
+				ui.remove("sticky_tab_" .. tostring(i))
+				stickyIds[i] = nil
+				prevStickyTabState[i] = nil
+			end
+		end
+		stickyTabCount = n
+	end
+
+	syncStickyThumb(ui, model)
+end
+
+local function buildStickyModal(ui: PaneUI)
+	ui.el("sticky_modal", "root", "div")
+	setClasses(ui, "sticky_modal", "nb-sticky-modal")
+	ui.bind("sticky_modal", "dismiss")
+	ui.bind("sticky_modal", "click")
+	ui.shortcut("sticky_modal", "escape", "close_sticky")
+
+	ui.el("sticky_modal_shell", "sticky_modal", "div")
+	setClasses(ui, "sticky_modal_shell", "nb-sticky-modal-shell")
+
+	ui.el("sticky_modal_cap", "sticky_modal_shell", "div")
+	setClasses(ui, "sticky_modal_cap", "nb-sticky-modal-cap")
+	ui.el("sticky_modal_cap_lbl", "sticky_modal_cap", "span")
+	setClasses(ui, "sticky_modal_cap_lbl", "nb-sticky-modal-cap-lbl")
+	setText(ui, "sticky_modal_cap_lbl", "便签")
+
+	ui.el("sticky_paper", "sticky_modal_shell", "div")
+	setClasses(ui, "sticky_paper", "nb-sticky-paper")
+
+	ui.el("sticky_paper_canvas", "sticky_paper", "div")
+	setClasses(ui, "sticky_paper_canvas", "nb-sticky-paper-canvas")
+	ui.canvas("sticky_paper_canvas", {
+		{ "image", 0, 0, STICKY_PAPER_W, STICKY_PAPER_H, "paper_dot_grid", radius = 12 },
+	})
+
+	ui.el("sticky_paper_inner", "sticky_paper", "div")
+	setClasses(ui, "sticky_paper_inner", "nb-sticky-paper-inner")
+
+	ui.el("sticky_modal_head", "sticky_paper_inner", "div")
+	setClasses(ui, "sticky_modal_head", "nb-sticky-modal-head")
+
+	ui.el("sticky_title_input", "sticky_modal_head", "input")
+	setClasses(ui, "sticky_title_input", "nb-sticky-title-input")
+	setAttr(ui, "sticky_title_input", "placeholder", "便签标题…")
+	setAttr(ui, "sticky_title_input", "spellcheck", "false")
+	ui.debounce("sticky_title_input", 400)
+	ui.bind("sticky_title_input", "input")
+
+	ui.el("sticky_modal_actions", "sticky_modal_head", "div")
+	setClasses(ui, "sticky_modal_actions", "nb-sticky-modal-actions")
+
+	ui.el("sticky_modal_status", "sticky_modal_actions", "span")
+	setClasses(ui, "sticky_modal_status", "nb-sticky-modal-status")
+
+	ui.el("btn_sticky_reroll", "sticky_modal_actions", "button")
+	setClasses(ui, "btn_sticky_reroll", "nb-sticky-action-btn nb-sticky-reroll-btn")
+	ui.bind("btn_sticky_reroll", "click")
+
+	ui.el("sticky_reroll_dot", "btn_sticky_reroll", "span")
+	setClasses(ui, "sticky_reroll_dot", "nb-sticky-reroll-dot")
+	ui.el("sticky_reroll_lbl", "btn_sticky_reroll", "span")
+	setText(ui, "sticky_reroll_lbl", "换色")
+
+	ui.el("btn_sticky_delete", "sticky_modal_actions", "button")
+	setClasses(ui, "btn_sticky_delete", "nb-sticky-action-btn nb-sticky-del-btn")
+	ui.bind("btn_sticky_delete", "click")
+	ui.el("sticky_del_icon", "btn_sticky_delete", "span")
+	setClasses(ui, "sticky_del_icon", "nb-icon-svg")
+	ui.svg("sticky_del_icon", TRASH_SVG)
+
+	ui.el("btn_sticky_close", "sticky_modal_actions", "button")
+	setClasses(ui, "btn_sticky_close", "nb-sticky-action-btn nb-sticky-close-btn")
+	setText(ui, "btn_sticky_close", "×")
+	ui.bind("btn_sticky_close", "click")
+
+	ui.el("sticky_modal_body", "sticky_paper_inner", "div")
+	setClasses(ui, "sticky_modal_body", "nb-sticky-modal-body")
+
+	ui.el("sticky_body_input", "sticky_modal_body", "textarea")
+	setClasses(ui, "sticky_body_input", "nb-sticky-body-input")
+	setAttr(ui, "sticky_body_input", "placeholder", "在点阵手账纸上记录灵感、待办或备忘… 停止输入 500ms 自动保存")
+	setAttr(ui, "sticky_body_input", "spellcheck", "false")
+	ui.debounce("sticky_body_input", 500)
+	ui.bind("sticky_body_input", "input")
+
+	ui.layer("sticky_modal", "modal", { trap = "modal", focus = "sticky_body_input" })
+	stickyModalMounted = true
+end
+
+local function syncStickyModal(ui: PaneUI, model: PanelModel)
+	local active = model.activeSticky
+	if active == nil then
+		if stickyModalMounted then
+			ui.remove("sticky_modal")
+			resetStickyModalCache()
+		end
+		return
+	end
+
+	hoveredStickyIdx = nil
+	hideStickyThumb(ui)
+
+	local freshlyMounted = false
+	if not stickyModalMounted then
+		buildStickyModal(ui)
+		freshlyMounted = true
+	end
+
+	activeStickyId = active.id
+	lastOpenedStickyId = active.id
+	local colorStr = tostring(active.color or 0)
+	setAttr(ui, "sticky_modal_cap", "data-color", colorStr)
+	setAttr(ui, "sticky_reroll_dot", "data-color", colorStr)
+	setText(ui, "sticky_modal_status", active.statusText or "已保存")
+
+	local statusCls = if active.status == "error"
+		then "nb-sticky-modal-status nb-status-error"
+		else "nb-sticky-modal-status"
+	setClasses(ui, "sticky_modal_status", statusCls)
+
+	if freshlyMounted or lastStickyRevision ~= active.revision then
+		ui.field("sticky_title_input", active.title or "")
+		ui.field("sticky_body_input", active.content or "")
+		lastStickyRevision = active.revision
+	end
+end
+
 local function applyModel(ui: PaneUI, model: PanelModel)
 	syncNoteSection(ui, model)
 	syncDetailDrawer(ui, model)
+	syncStickyDock(ui, model)
+	syncStickyModal(ui, model)
 	syncCalendarDock(ui, model)
 	prevModel = model
 end
@@ -746,6 +1243,7 @@ local function mount(ui: PaneUI, model: PanelModel)
 	ui.shortcut("root", "escape", "close_detail")
 
 	buildNotePane(ui)
+	buildStickyDock(ui)
 
 	ui.el("cal_dock", "root", "div")
 	ui.classes("cal_dock", "nb-cal-dock")
@@ -774,6 +1272,79 @@ local function on_event(ui: PaneUI, ev: PaneEvent)
 		return
 	end
 
+	if ev.key == "sticky_modal" then
+		if ev.ev == "dismiss"
+			or (ev.ev == "shortcut" and ev.value == "close_sticky")
+			or (ev.ev == "click" and ev.target == "sticky_modal")
+		then
+			ui.send("sticky_modal", "close_sticky", "")
+		end
+		return
+	end
+
+	if ev.key == "sticky_title_input" and ev.ev == "input" then
+		local targetId = if activeStickyId ~= "" then activeStickyId else lastOpenedStickyId
+		if targetId ~= "" then
+			ui.send("sticky_title_input", "save_sticky_title", targetId .. "\n" .. (ev.value or ""))
+		end
+		return
+	end
+
+	if ev.key == "sticky_body_input" and ev.ev == "input" then
+		local targetId = if activeStickyId ~= "" then activeStickyId else lastOpenedStickyId
+		if targetId ~= "" then
+			ui.send("sticky_body_input", "save_sticky_body", targetId .. "\n" .. (ev.value or ""))
+		end
+		return
+	end
+
+	if ev.key == "btn_sticky_delete" and ev.ev == "confirm" then
+		if ev.value == "confirm" and activeStickyId ~= "" then
+			ui.send("btn_sticky_delete", "delete_sticky", activeStickyId)
+		end
+		return
+	end
+
+	if ev.key == "sticky_rail" and ev.ev == "pointerleave" then
+		if hoveredStickyIdx ~= nil then
+			hoveredStickyIdx = nil
+			refreshStickyWaveClasses(ui, prevModel)
+			hideStickyThumb(ui)
+		end
+		return
+	end
+
+	local hoverTabStr = string.match(ev.key, "^sticky_tab_(%d+)$")
+	if hoverTabStr ~= nil then
+		local idx = tonumber(hoverTabStr)
+		if idx ~= nil then
+			if ev.ev == "pointerenter" then
+				if hoveredStickyIdx ~= idx then
+					hoveredStickyIdx = idx
+					refreshStickyWaveClasses(ui, prevModel)
+					syncStickyThumb(ui, prevModel)
+				end
+				return
+			elseif ev.ev == "pointerleave" then
+				if hoveredStickyIdx == idx then
+					hoveredStickyIdx = nil
+					refreshStickyWaveClasses(ui, prevModel)
+					hideStickyThumb(ui)
+				end
+				return
+			elseif ev.ev == "click" then
+				local id = stickyIds[idx]
+				if id ~= nil and id ~= "" then
+					hoveredStickyIdx = nil
+					refreshStickyWaveClasses(ui, prevModel)
+					hideStickyThumb(ui)
+					ui.send("sticky_rail", "open_sticky", id)
+				end
+				return
+			end
+		end
+	end
+
 	if ev.key == "editor" and ev.ev == "input" then
 		ui.send("editor", "edit_content", currentNoteDate .. "\n" .. (ev.value or ""))
 		return
@@ -783,7 +1354,26 @@ local function on_event(ui: PaneUI, ev: PaneEvent)
 		return
 	end
 
-	if ev.key == "btn_create" then
+	if ev.key == "btn_sticky_add" or ev.key == "sticky_empty_btn" then
+		ui.send(ev.key, "create_sticky", "")
+	elseif ev.key == "btn_sticky_close" then
+		ui.send("btn_sticky_close", "close_sticky", "")
+	elseif ev.key == "btn_sticky_reroll" then
+		if activeStickyId ~= "" then
+			ui.send("btn_sticky_reroll", "reroll_sticky_color", activeStickyId)
+		end
+	elseif ev.key == "btn_sticky_delete" then
+		if activeStickyId ~= "" then
+			ui.confirm("btn_sticky_delete", {
+				title = "删除便签",
+				message = "确定要永久删除这张便签吗？",
+				confirm = "删除",
+				cancel = "取消",
+				destructive = true,
+				default = "cancel",
+			})
+		end
+	elseif ev.key == "btn_create" then
 		ui.send("btn_create", "create_note", "")
 	elseif ev.key == "btn_mode" then
 		ui.send("btn_mode", "toggle_mode", "")
