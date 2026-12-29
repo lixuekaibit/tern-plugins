@@ -1,0 +1,34 @@
+size 1440 900
+ready
+plugins run plugin.notebook.toggle
+wait 2000
+shot 01-opened-default
+click ".nb-day.is-today"
+wait 400
+shot 02-drawer-opened
+click ".nb-drawer-metric"
+wait 400
+shot 03-drawer-metric-total
+click ".nb-btn-close"
+wait 400
+shot 04-drawer-closed
+click ".nb-btn-mode"
+wait 400
+shot 05-preview-mode
+click ".nb-btn-mode"
+wait 400
+click ".nb-day:not(.is-today):not(.is-outside):not(.has-note)"
+wait 400
+shot 06-history-empty-drawer
+click ".nb-btn-accent"
+wait 400
+shot 07-history-created
+click ".nb-cal-toggle"
+wait 400
+shot 08-collapsed
+click ".nb-btn-expand"
+wait 400
+shot 09-expanded
+plugins run plugin.notebook.toggle
+wait 400
+shot 10-closed

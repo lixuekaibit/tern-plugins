@@ -1,0 +1,21 @@
+schema = 1
+id = "notebook"
+name = "Notebook"
+version = "0.1.0"
+description = "Right-side Obsidian daily markdown notebook and token usage calendar."
+icon = "book"
+
+host = "host.luau"
+window = "window.luau"
+
+[ui.panel]
+entry = "panel.luau"
+styles = ["panel.css"]
+
+[[blocks]]
+id = "panel"
+title = "Notebook"
+icon = "book"
+palette = true
+fullscreen = false
+ui = "panel"
