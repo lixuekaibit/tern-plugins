@@ -11,6 +11,7 @@ window = "window.luau"
 [ui.panel]
 entry = "panel.luau"
 styles = ["panel.css"]
+images = ["assets/paper_dot_grid.png"]
 
 [[blocks]]
 id = "panel"

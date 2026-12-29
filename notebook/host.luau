@@ -4,6 +4,9 @@ local configMod = require("./lib/config")
 local dateMod = require("./lib/date")
 local noteMod = require("./lib/note")
 local providersMod = require("./lib/providers")
+local stickyMod = require("./lib/sticky")
+
+type StickyNote = stickyMod.StickyNote
 
 type ModelUsage = {
 	input: number,
@@ -27,6 +30,7 @@ type Thresholds = {
 
 type NotebookConfig = {
 	journal_dir: string,
+	stickies_file: string,
 	start_date: string,
 	refresh_interval_sec: number,
 	thresholds: Thresholds,
@@ -68,6 +72,10 @@ type State = {
 	note: NoteState,
 	grid: { CalendarCell },
 	noteDatesInMonth: { [string]: boolean },
+	activeStickyId: string?,
+	stickyRevision: number,
+	stickyStatus: "saved" | "dirty" | "error",
+	stickyStatusText: string,
 }
 
 type InstanceEntry = {
@@ -91,7 +99,7 @@ local function split_view_month(ym: string): (string, string)
 	return monthShort, yearStr
 end
 
--- Shared host-level usage coordinator (one scan + one timer across all panes)
+-- Shared host-level usage and sticky-notes coordinator
 local instances: { [number]: InstanceEntry } = {}
 local sharedUsage: UsageByDate = {}
 local sharedLoading = false
@@ -99,6 +107,75 @@ local sharedLastRefreshed: string? = nil
 local scanInFlight = false
 local refreshTimer: TimerHandle? = nil
 local activeConfig: NotebookConfig? = nil
+
+local sharedStickies: { StickyNote } = {}
+local sharedStickiesLoaded = false
+local sharedStickiesPath = ""
+
+local function find_sticky_index(id: string): number?
+	for i, item in ipairs(sharedStickies) do
+		if item.id == id then
+			return i
+		end
+	end
+	return nil
+end
+
+local function stickies_signature(items: { StickyNote }): string
+	local parts: { string } = {}
+	for _, s in ipairs(items) do
+		table.insert(parts, table.concat({
+			s.id,
+			s.title,
+			s.content,
+			tostring(s.color),
+			tostring(s.tilt),
+			tostring(s.lift),
+			s.updated_at,
+		}, "\0"))
+	end
+	return table.concat(parts, "\1")
+end
+
+local function ensure_stickies_loaded(path: string)
+	if not sharedStickiesLoaded or sharedStickiesPath ~= path then
+		sharedStickies = stickyMod.read_stickies(path)
+		sharedStickiesLoaded = true
+		sharedStickiesPath = path
+	end
+end
+
+local function reload_stickies_if_clean(state: State): boolean
+	for _, inst in pairs(instances) do
+		if inst.state.activeStickyId ~= nil then
+			return false
+		end
+	end
+	local path = state.config.stickies_file
+	local fresh = stickyMod.read_stickies(path)
+	if sharedStickiesPath ~= path or stickies_signature(fresh) ~= stickies_signature(sharedStickies) then
+		sharedStickies = fresh
+		sharedStickiesLoaded = true
+		sharedStickiesPath = path
+		return true
+	end
+	return false
+end
+
+local function render_other_instances(exceptPane: number?, bumpStickyId: string?)
+	for paneId, inst in pairs(instances) do
+		if paneId ~= exceptPane then
+			if bumpStickyId ~= nil and inst.state.activeStickyId == bumpStickyId then
+				inst.state.stickyRevision = inst.state.stickyRevision + 1
+			end
+			inst.cx:render()
+		end
+	end
+end
+
+local function now_stamp(): string
+	return dateMod.today() .. " " .. dateMod.now_hms()
+end
 
 local function clamp_split_basis(v: number): number
 	if v < MIN_SPLIT_BASIS then
@@ -322,6 +399,7 @@ local def: BlockDef<State> = {
 		local viewMonth = dateMod.year_month_of(today)
 		local grid = dateMod.build_month_grid(viewMonth, today)
 		local noteDatesInMonth = noteMod.scan_month_notes(cfg.journal_dir, viewMonth, visible_dates_set(grid))
+		ensure_stickies_loaded(cfg.stickies_file)
 
 		local state: State = {
 			config = cfg,
@@ -345,6 +423,10 @@ local def: BlockDef<State> = {
 			},
 			grid = grid,
 			noteDatesInMonth = noteDatesInMonth,
+			activeStickyId = nil,
+			stickyRevision = 1,
+			stickyStatus = "saved",
+			stickyStatusText = "已保存",
 		}
 
 		instances[cx.pane] = { state = state, cx = cx }
@@ -424,6 +506,32 @@ local def: BlockDef<State> = {
 		local hasData = selUsage ~= nil and (selInput > 0 or selCacheRead > 0 or selOutput > 0 or #modelItems > 0)
 		local viewMonthShort, viewYear = split_view_month(state.viewMonth)
 
+		local stickyItems: { any } = {}
+		local activeStickyModel: any = nil
+		for _, s in ipairs(sharedStickies) do
+			table.insert(stickyItems, {
+				id = s.id,
+				title = s.title,
+				label = stickyMod.tab_label(s),
+				previewLines = tern.json.array(stickyMod.preview_lines(s, 4)),
+				color = s.color,
+				tilt = s.tilt,
+				lift = s.lift,
+				updatedAt = s.updated_at,
+			})
+			if state.activeStickyId == s.id then
+				activeStickyModel = {
+					id = s.id,
+					title = s.title,
+					content = s.content,
+					color = s.color,
+					revision = state.stickyRevision,
+					status = state.stickyStatus,
+					statusText = state.stickyStatusText,
+				}
+			end
+		end
+
 		return {
 			today = state.today,
 			selectedDate = state.selectedDate,
@@ -446,6 +554,8 @@ local def: BlockDef<State> = {
 				status = state.note.status,
 				statusText = state.note.statusText,
 			},
+			stickies = tern.json.array(stickyItems),
+			activeSticky = activeStickyModel,
 			cells = tern.json.array(cellItems),
 			detail = {
 				date = state.selectedDate,
@@ -465,7 +575,7 @@ local def: BlockDef<State> = {
 		}
 	end,
 
-	event = function(state: State, ev: UiEvent, _cx: BlockCx)
+	event = function(state: State, ev: UiEvent, cx: BlockCx)
 		local name = ev.ev
 
 		if name == "edit_content" then
@@ -523,11 +633,13 @@ local def: BlockDef<State> = {
 					state.detailOpen = false
 				else
 					reload_note_if_clean(state)
+					state.activeStickyId = nil
 					state.detailOpen = true
 				end
 				return
 			end
 			state.selectedDate = target
+			state.activeStickyId = nil
 			state.detailOpen = true
 			local res = noteMod.read_note(state.config.journal_dir, target)
 			state.note.date = res.date
@@ -576,6 +688,129 @@ local def: BlockDef<State> = {
 
 		elseif name == "focus_panel" then
 			reload_note_if_clean(state)
+			reload_stickies_if_clean(state)
+
+		elseif name == "create_sticky" then
+			local created = stickyMod.new_sticky(sharedStickies, now_stamp())
+			table.insert(sharedStickies, created)
+			local ok, err = stickyMod.write_stickies(state.config.stickies_file, sharedStickies)
+			state.activeStickyId = created.id
+			state.detailOpen = false
+			state.stickyRevision = state.stickyRevision + 1
+			if ok then
+				state.stickyStatus = "saved"
+				state.stickyStatusText = "已创建"
+			else
+				state.stickyStatus = "error"
+				state.stickyStatusText = "保存失败"
+				tern.log.warn("notebook: failed to save new sticky:", tostring(err))
+			end
+			render_other_instances(cx.pane, nil)
+
+		elseif name == "open_sticky" then
+			local targetId = ev.value
+			if type(targetId) ~= "string" or #targetId == 0 then
+				return
+			end
+			if state.activeStickyId == nil then
+				if reload_stickies_if_clean(state) then
+					render_other_instances(cx.pane, nil)
+				end
+			end
+			local idx = find_sticky_index(targetId)
+			if idx == nil then
+				return
+			end
+			state.activeStickyId = targetId
+			state.detailOpen = false
+			state.stickyRevision = state.stickyRevision + 1
+			state.stickyStatus = "saved"
+			state.stickyStatusText = "已保存"
+
+		elseif name == "close_sticky" then
+			state.activeStickyId = nil
+
+		elseif name == "save_sticky_title" or name == "save_sticky_body" then
+			local raw = ev.value
+			if type(raw) ~= "string" then
+				return
+			end
+			local nl = string.find(raw, "\n", 1, true)
+			if nl == nil or nl <= 1 then
+				return
+			end
+			local targetId = string.sub(raw, 1, nl - 1)
+			local val = string.sub(raw, nl + 1)
+			local idx = find_sticky_index(targetId)
+			if idx == nil then
+				return
+			end
+			local item = sharedStickies[idx]
+			if name == "save_sticky_title" then
+				item.title = val
+			else
+				item.content = val
+			end
+			item.updated_at = now_stamp()
+			local ok_w, err_w = stickyMod.write_stickies(state.config.stickies_file, sharedStickies)
+			if ok_w then
+				state.stickyStatus = "saved"
+				state.stickyStatusText = "已保存"
+			else
+				state.stickyStatus = "error"
+				state.stickyStatusText = "保存失败"
+				tern.log.warn("notebook: failed to save sticky:", tostring(err_w))
+			end
+			render_other_instances(cx.pane, targetId)
+
+		elseif name == "reroll_sticky_color" then
+			local targetId = ev.value
+			if type(targetId) ~= "string" or #targetId == 0 then
+				return
+			end
+			local idx = find_sticky_index(targetId)
+			if idx == nil then
+				return
+			end
+			local item = sharedStickies[idx]
+			item.color = stickyMod.reroll_color(item.color)
+			item.updated_at = now_stamp()
+			local ok_w, err_w = stickyMod.write_stickies(state.config.stickies_file, sharedStickies)
+			if ok_w then
+				state.stickyStatus = "saved"
+				state.stickyStatusText = "已换色"
+			else
+				state.stickyStatus = "error"
+				state.stickyStatusText = "保存失败"
+				tern.log.warn("notebook: failed to save recolored sticky:", tostring(err_w))
+			end
+			render_other_instances(cx.pane, nil)
+
+		elseif name == "delete_sticky" then
+			local targetId = ev.value
+			if type(targetId) ~= "string" or #targetId == 0 then
+				return
+			end
+			local idx = find_sticky_index(targetId)
+			if idx == nil then
+				return
+			end
+			table.remove(sharedStickies, idx)
+			local ok_w, err_w = stickyMod.write_stickies(state.config.stickies_file, sharedStickies)
+			if not ok_w then
+				tern.log.warn("notebook: failed to persist sticky deletion:", tostring(err_w))
+			end
+			if state.activeStickyId == targetId then
+				state.activeStickyId = nil
+			end
+			for paneId, inst in pairs(instances) do
+				if paneId ~= cx.pane then
+					if inst.state.activeStickyId == targetId then
+						inst.state.activeStickyId = nil
+					end
+					inst.cx:render()
+				end
+			end
 
 		elseif name == "toggle_metric" then
 			state.metric = if state.metric == "non_cache" then "total" else "non_cache"
@@ -601,6 +836,7 @@ local def: BlockDef<State> = {
 			for _, inst in pairs(instances) do
 				inst.state.config = refreshedCfg
 			end
+			ensure_stickies_loaded(refreshedCfg.stickies_file)
 			trigger_usage_scan(refreshedCfg)
 			ensure_timer(refreshedCfg.refresh_interval_sec)
 		end
@@ -620,7 +856,9 @@ tern.on("message", function(ev: HostMessage, _cx: EffectCx): any
 	if type(ev.data) == "table" and ev.data.type == "focus_pane" and type(ev.data.pane) == "number" then
 		local inst = instances[ev.data.pane]
 		if inst ~= nil then
-			if reload_note_if_clean(inst.state) then
+			local changedNote = reload_note_if_clean(inst.state)
+			local changedStickies = reload_stickies_if_clean(inst.state)
+			if changedNote or changedStickies then
 				inst.cx:render()
 			end
 		end
@@ -631,6 +869,8 @@ end)
 
 tern.on("unload", function(_cx: EffectCx)
 	cancel_timer()
+	sharedStickiesLoaded = false
+	sharedStickiesPath = ""
 	for k in pairs(instances) do
 		instances[k] = nil
 	end
